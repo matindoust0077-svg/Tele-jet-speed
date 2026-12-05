@@ -1,0 +1,238 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Generate project
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          true
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          rootProject.name = 'AyuSpeedBoost'
+          include ':app'
+          EOF_FILE
+          true
+          cat > build.gradle <<'EOF_FILE'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF_FILE
+          true
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=false
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_FILE'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.speedboost.ayupatch'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.speedboost.ayupatch'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 2
+                  versionName '1.1'
+              }
+              buildTypes { release { minifyEnabled false } }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="AyuSpeedBoost"
+                  android:allowBackup="false">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription"
+                      android:value="Raises Telegram file download/upload parallelism and chunk size." />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+                  <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/arrays.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposed_scope">
+                  <item>org.telegram.messenger</item>
+              </string-array>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/xposed_init <<'EOF_FILE'
+          com.speedboost.ayupatch.AyuSpeedHook
+          EOF_FILE
+          mkdir -p app/src/main/java/com/speedboost/ayupatch
+          cat > app/src/main/java/com/speedboost/ayupatch/AyuSpeedHook.java <<'EOF_FILE'
+          package com.speedboost.ayupatch;
+
+          import java.lang.reflect.Field;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class AyuSpeedHook implements IXposedHookLoadPackage {
+
+              // MTProto rules: limit <= 1 MiB, multiple of 4 KiB, must not cross a 1 MiB boundary.
+              // 256 KiB is safe for normal and CDN downloads (CDN checks use 128 KiB blocks).
+              private static final int DL_CHUNK = 256 * 1024;
+              private static final int DL_REQUESTS = 8;
+              // saveFilePart / saveBigFilePart: part size max 512 KiB.
+              private static final int UL_CHUNK = 512 * 1024;
+              private static final int UL_REQUESTS = 8;
+
+              private static final String TAG = "[AyuSpeedBoost] ";
+
+              private static final String[] LOAD_CLASSES = {
+                      "org.telegram.messenger.FileLoadOperation",
+                      "org.telegram.tgnet.FileLoadOperation"};
+              private static final String[] UPLOAD_CLASSES = {
+                      "org.telegram.messenger.FileUploadOperation",
+                      "org.telegram.tgnet.FileUploadOperation"};
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+                  try {
+                      hookDownload(lpparam.classLoader);
+                  } catch (Throwable t) {
+                      XposedBridge.log(TAG + "download hook failed: " + t);
+                  }
+                  try {
+                      hookUpload(lpparam.classLoader);
+                  } catch (Throwable t) {
+                      XposedBridge.log(TAG + "upload hook failed: " + t);
+                  }
+              }
+
+              private void hookDownload(ClassLoader cl) {
+                  Class<?> c = find(cl, LOAD_CLASSES);
+                  if (c == null) {
+                      XposedBridge.log(TAG + "FileLoadOperation not found");
+                      return;
+                  }
+                  XposedBridge.hookAllConstructors(c, new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam p) {
+                          int n = setInts(p.thisObject, DL_CHUNK,
+                                  "downloadChunkSize", "downloadChunkSizeBig", "downloadChunkSizeAnimation");
+                          n += setInts(p.thisObject, DL_REQUESTS,
+                                  "maxDownloadRequests", "maxDownloadRequestsBig", "maxDownloadRequestsAnimation");
+                          XposedBridge.log(TAG + "download: patched " + n + " base fields");
+                      }
+                  });
+                  // Request count can be changed safely at any time.
+                  XposedBridge.hookAllMethods(c, "startDownloadRequest", new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam p) {
+                          raiseIfLower(p.thisObject, DL_REQUESTS, "currentMaxDownloadRequests");
+                      }
+                  });
+              }
+
+              private void hookUpload(ClassLoader cl) {
+                  Class<?> c = find(cl, UPLOAD_CLASSES);
+                  if (c == null) {
+                      XposedBridge.log(TAG + "FileUploadOperation not found");
+                      return;
+                  }
+                  XposedBridge.hookAllConstructors(c, new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam p) {
+                          int n = setInts(p.thisObject, UL_CHUNK, "uploadChunkSize");
+                          n += setInts(p.thisObject, UL_REQUESTS, "maxRequestsCount");
+                          XposedBridge.log(TAG + "upload: patched " + n + " base fields");
+                      }
+                  });
+                  XposedBridge.hookAllMethods(c, "startUploadRequest", new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam p) {
+                          raiseIfLower(p.thisObject, UL_REQUESTS, "maxRequestsCount");
+                      }
+                  });
+              }
+
+              private static Class<?> find(ClassLoader cl, String[] names) {
+                  for (String n : names) {
+                      Class<?> c = XposedHelpers.findClassIfExists(n, cl);
+                      if (c != null) return c;
+                  }
+                  return null;
+              }
+
+              private static Field field(Class<?> c, String name) {
+                  for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+                      try {
+                          Field f = k.getDeclaredField(name);
+                          if (f.getType() == int.class && !java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                              f.setAccessible(true);
+                              return f;
+                          }
+                      } catch (NoSuchFieldException ignored) {
+                      }
+                  }
+                  return null;
+              }
+
+              private static int setInts(Object o, int v, String... names) {
+                  int ok = 0;
+                  for (String n : names) {
+                      try {
+                          Field f = field(o.getClass(), n);
+                          if (f != null) {
+                              f.setInt(o, v);
+                              ok++;
+                          }
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  return ok;
+              }
+
+              private static void raiseIfLower(Object o, int v, String name) {
+                  try {
+                      Field f = field(o.getClass(), name);
+                      if (f != null && f.getInt(o) < v) f.setInt(o, v);
+                  } catch (Throwable ignored) {
+                  }
+              }
+          }
+          EOF_FILE
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AyuSpeedBoost-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
